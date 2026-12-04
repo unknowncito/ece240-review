@@ -67,33 +67,144 @@
     return e;
   }
 
-  function codeBlock(code, lang, output) {
+  // Static, read-only code block (used for quiz question code snippets).
+  function staticCodeBlock(code, lang) {
     const lineCount = code.split("\n").length;
     const linesText = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
     const linesEl = el("div", { class: "lines" });
     linesEl.textContent = linesText;
     const pre = el("pre", { html: highlight(code, lang) });
     const wrap = el("div", { class: "code-wrap" }, [linesEl, pre]);
-    const box = el("div", { class: "codeblock" }, [wrap]);
+    return el("div", { class: "codeblock" }, [wrap]);
+  }
 
-    if (output !== undefined && output !== null) {
+  // Runs code for real against a free, no-key online compiler (Wandbox).
+  const WANDBOX_COMPILERS = { java: "openjdk-jdk-21+35", c: "gcc-13.2.0-c" };
+  async function runOnWandbox(code, lang) {
+    const compiler = WANDBOX_COMPILERS[lang] || WANDBOX_COMPILERS.java;
+    const body = { code: code, compiler: compiler };
+    if (lang === "c") body["compiler-option-raw"] = "-std=c17";
+    const res = await fetch("https://wandbox.org/api/compile.json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 429) {
+      const err = new Error("rate-limited");
+      err.rateLimited = true;
+      throw err;
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    const ranOk = data.status === "0" || data.status === 0;
+    const out = (data.program_output || "").replace(/\n+$/, "");
+    if (ranOk) {
+      return { text: out || "(no output)", kind: out ? "success" : "neutral" };
+    }
+    const err = (data.compiler_error || data.program_error || "The program did not run successfully.").trim();
+    return { text: (out ? out + "\n\n" : "") + err, kind: "error" };
+  }
+
+  // Editable + runnable code block (used for lesson examples).
+  function interactiveCodeBlock(originalCode, lang, output, noRun) {
+    const box = el("div", { class: "codeblock" });
+    const linesEl = el("div", { class: "lines" });
+    const highlightLayer = el("pre", { class: "highlight-layer" });
+    const textarea = document.createElement("textarea");
+    textarea.className = "code-input";
+    textarea.spellcheck = false;
+    textarea.setAttribute("wrap", "off");
+    textarea.setAttribute("autocapitalize", "off");
+    textarea.setAttribute("autocomplete", "off");
+    textarea.value = originalCode;
+
+    function refresh() {
+      const lineCount = textarea.value.split("\n").length;
+      linesEl.textContent = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
+      highlightLayer.innerHTML = highlight(textarea.value, lang) + "\n";
+      textarea.rows = Math.max(lineCount, 1);
+      box.classList.toggle("edited", textarea.value !== originalCode);
+    }
+    function syncScroll() {
+      highlightLayer.scrollTop = textarea.scrollTop;
+      highlightLayer.scrollLeft = textarea.scrollLeft;
+    }
+    textarea.addEventListener("input", refresh);
+    textarea.addEventListener("scroll", syncScroll);
+    textarea.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const s = textarea.selectionStart, eIdx = textarea.selectionEnd;
+        textarea.value = textarea.value.slice(0, s) + "    " + textarea.value.slice(eIdx);
+        textarea.selectionStart = textarea.selectionEnd = s + 4;
+        refresh();
+      }
+    });
+
+    const codeArea = el("div", { class: "code-area" }, [highlightLayer, textarea]);
+    const wrapRow = el("div", { class: "code-wrap" }, [linesEl, codeArea]);
+    box.appendChild(wrapRow);
+    refresh();
+
+    const runRow = el("div", { class: "run-row" });
+    if (!noRun) {
+      const runBtn = el("button", { class: "run-btn" });
+      runBtn.textContent = "Run \u25B6";
+      const resetBtn = el("button", { class: "reset-btn" });
+      resetBtn.textContent = "Reset";
+      resetBtn.style.display = "none";
+      const hint = el("span", { class: "run-hint" });
+      hint.textContent = "Edit the code, then Run it \u2014 real compiler, real output.";
+
       const outPanel = el("div", { class: "output-panel" });
       const label = el("span", { class: "label" }); label.textContent = "Output";
-      const body = document.createElement("span");
-      body.textContent = output;
+      const body = document.createElement("pre");
+      body.className = "output-body";
       outPanel.appendChild(label);
       outPanel.appendChild(body);
 
-      const btn = el("button", { class: "run-btn" });
-      btn.textContent = "Run Example \u25B6";
-      btn.addEventListener("click", () => {
-        const showing = outPanel.classList.toggle("show");
-        btn.textContent = showing ? "Hide Output" : "Run Example \u25B6";
+      runBtn.addEventListener("click", async () => {
+        runBtn.disabled = true;
+        runBtn.textContent = "Running\u2026";
+        outPanel.classList.add("show");
+        body.className = "output-body neutral";
+        body.textContent = "Compiling and running\u2026";
+        try {
+          const result = await runOnWandbox(textarea.value, lang);
+          body.textContent = result.text;
+          body.className = "output-body " + result.kind;
+        } catch (err) {
+          body.textContent = err && err.rateLimited
+            ? "The free code runner is busy right now (rate-limited). Wait a few seconds and press Run again."
+            : "Couldn't reach the code runner. Check your connection and try again.";
+          body.className = "output-body error";
+        }
+        runBtn.disabled = false;
+        runBtn.textContent = "Run \u25B6";
       });
-      const runRow = el("div", { class: "run-row" }, [btn]);
+
+      resetBtn.addEventListener("click", () => {
+        textarea.value = originalCode;
+        refresh();
+        resetBtn.style.display = "none";
+        outPanel.classList.remove("show");
+      });
+      textarea.addEventListener("input", () => {
+        resetBtn.style.display = textarea.value !== originalCode ? "inline-block" : "none";
+      });
+
+      runRow.appendChild(runBtn);
+      runRow.appendChild(resetBtn);
+      runRow.appendChild(hint);
       box.appendChild(runRow);
       box.appendChild(outPanel);
+    } else {
+      const hint = el("span", { class: "run-hint" });
+      hint.textContent = "This shows a debugger session, not standalone code \u2014 displayed for reference.";
+      runRow.appendChild(hint);
+      box.appendChild(runRow);
     }
+
     return box;
   }
 
@@ -128,7 +239,7 @@
     const body = el("div", { html: lesson.html });
     const section = el("div", { class: "lesson" }, [h3, body]);
     if (lesson.code) {
-      section.appendChild(codeBlock(lesson.code, lang, lesson.output));
+      section.appendChild(interactiveCodeBlock(lesson.code, lang, lesson.output, lesson.noRun));
     }
     return section;
   }
@@ -151,7 +262,7 @@
       const stem = el("p", { class: "qstem" });
       stem.textContent = (qi + 1) + ". " + q.stem;
       qWrap.appendChild(stem);
-      if (q.code) qWrap.appendChild(codeBlock(q.code, lang, null));
+      if (q.code) qWrap.appendChild(staticCodeBlock(q.code, lang));
       const optsWrap = el("div", { class: "options" });
       const letters = "ABCDE";
       let answered = false;
