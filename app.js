@@ -105,46 +105,186 @@
     return { text: (out ? out + "\n\n" : "") + err, kind: "error" };
   }
 
+  // --- cursor-offset + text-model helpers for the contenteditable code editor ---
+  // Every newline in the editor is represented as a real <br> element (never a
+  // literal "\n" character inside a text node). That is the key design choice:
+  // placing a DOM caret at the exact end of a text node that itself ends in "\n"
+  // is a genuine cross-browser ambiguity (end-of-line-N vs. start-of-line-N+1),
+  // and engines resolve it inconsistently once you start typing again. A <br>
+  // element has no such ambiguity: "before it" and "after it" are distinct,
+  // well-defined DOM positions in every engine. Each <br> has a fixed "weight"
+  // of 1 (matching the single "\n" character it stands for); text nodes weigh
+  // their character length. getCursorOffset/setCursorOffset/domToText all share
+  // this same weight model so they can never disagree with one another.
+  // A lone trailing <br> with nothing after it is ALSO an ambiguous caret position
+  // in every engine (this is exactly why native contenteditable keeps a double
+  // <br> for an empty trailing line). renderHighlight() appends one of these
+  // whenever the code ends in "\n"; it must never count as a real character.
+  function isEofPad(node) {
+    return node.nodeType === 1 && node.nodeName === "BR" && node.classList.contains("eof-pad");
+  }
+  function weightOf(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent.length;
+    if (isEofPad(node)) return 0;
+    if (node.nodeName === "BR") return 1;
+    let sum = 0;
+    for (const child of node.childNodes) sum += weightOf(child);
+    return sum;
+  }
+  function domToText(container) {
+    let out = "";
+    for (const child of container.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) out += child.textContent.replace(/\u00a0/g, " ");
+      else if (isEofPad(child)) { /* placeholder only, not real content */ }
+      else if (child.nodeName === "BR") out += "\n";
+      else out += domToText(child);
+    }
+    return out;
+  }
+  function getCursorOffset(container) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    const range = sel.getRangeAt(0);
+    if (!container.contains(range.startContainer)) return null;
+    function resolve(node) {
+      if (node === range.startContainer && node.nodeType === Node.TEXT_NODE) {
+        return range.startOffset;
+      }
+      if (node.nodeType === Node.TEXT_NODE || node.nodeName === "BR") return null;
+      let sum = 0;
+      const kids = node.childNodes;
+      for (let i = 0; i < kids.length; i++) {
+        const child = kids[i];
+        if (node === range.startContainer && i === range.startOffset) return sum;
+        if (child === range.startContainer || child.contains(range.startContainer)) {
+          const inner = resolve(child);
+          if (inner !== null) return sum + inner;
+        }
+        sum += weightOf(child);
+      }
+      if (node === range.startContainer && range.startOffset >= kids.length) return sum;
+      return null;
+    }
+    return resolve(container);
+  }
+  function setCursorOffset(container, offset) {
+    const sel = window.getSelection();
+    const range = document.createRange();
+    let remaining = offset;
+    function place(node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const len = node.textContent.length;
+        if (remaining <= len) { range.setStart(node, Math.max(remaining, 0)); return true; }
+        remaining -= len;
+        return false;
+      }
+      if (node.nodeName === "BR") {
+        if (remaining <= 0) { range.setStartBefore(node); return true; }
+        if (remaining === 1) { range.setStartAfter(node); return true; }
+        remaining -= 1;
+        return false;
+      }
+      for (const child of Array.from(node.childNodes)) {
+        if (place(child)) return true;
+      }
+      return false;
+    }
+    if (!place(container)) {
+      range.selectNodeContents(container);
+      range.collapse(false);
+    } else {
+      range.collapse(true);
+    }
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
   // Editable + runnable code block (used for lesson examples).
+  // Uses a single contenteditable <pre> (re-highlighted on every keystroke,
+  // with the caret position saved/restored by plain character offset) instead
+  // of a textarea-over-highlight overlay, since overlay techniques are prone
+  // to drifting out of alignment between browser engines.
   function interactiveCodeBlock(originalCode, lang, output, noRun) {
     const box = el("div", { class: "codeblock" });
     const linesEl = el("div", { class: "lines" });
-    const highlightLayer = el("pre", { class: "highlight-layer" });
-    const textarea = document.createElement("textarea");
-    textarea.className = "code-input";
-    textarea.spellcheck = false;
-    textarea.setAttribute("wrap", "off");
-    textarea.setAttribute("autocapitalize", "off");
-    textarea.setAttribute("autocomplete", "off");
-    textarea.value = originalCode;
+    const editor = document.createElement("pre");
+    editor.className = "code-editor";
+    editor.contentEditable = "true";
+    editor.spellcheck = false;
+    editor.setAttribute("autocapitalize", "off");
+    editor.setAttribute("autocorrect", "off");
+    editor.setAttribute("translate", "no");
 
-    function refresh() {
-      const lineCount = textarea.value.split("\n").length;
+    let currentCode = originalCode;
+
+    function renderHighlight() {
+      // Convert every literal newline in the highlighted markup into a real <br>
+      // element (see the big comment above getCursorOffset for why). When the
+      // code ends in a newline, the trailing line is empty, so add one more
+      // placeholder <br> purely so the caret has a real, unambiguous DOM
+      // position to land on at the very end (see isEofPad above).
+      let html = highlight(currentCode, lang).replace(/\n/g, "<br>");
+      if (currentCode.endsWith("\n")) html += '<br class="eof-pad">';
+      editor.innerHTML = html;
+    }
+    function updateLines() {
+      const lineCount = currentCode.split("\n").length;
       linesEl.textContent = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
-      highlightLayer.innerHTML = highlight(textarea.value, lang) + "\n";
-      textarea.rows = Math.max(lineCount, 1);
-      box.classList.toggle("edited", textarea.value !== originalCode);
     }
     function syncScroll() {
-      highlightLayer.scrollTop = textarea.scrollTop;
-      highlightLayer.scrollLeft = textarea.scrollLeft;
+      linesEl.scrollTop = editor.scrollTop;
     }
-    textarea.addEventListener("input", refresh);
-    textarea.addEventListener("scroll", syncScroll);
-    textarea.addEventListener("keydown", (e) => {
-      if (e.key === "Tab") {
+    function applyEdit(newCode, caretAt) {
+      currentCode = newCode;
+      renderHighlight();
+      updateLines();
+      setCursorOffset(editor, caretAt);
+      box.classList.toggle("edited", currentCode !== originalCode);
+    }
+
+    editor.addEventListener("input", () => {
+      const offset = getCursorOffset(editor);
+      // Selecting everything and deleting it leaves the browser's OWN bare <br>
+      // placeholder behind (not ours - it has no eof-pad class) just so the
+      // region stays clickable. Normalize that specific case back to "".
+      const isBarePlaceholder = editor.childNodes.length === 1 &&
+        editor.firstChild.nodeName === "BR" && !isEofPad(editor.firstChild);
+      const text = isBarePlaceholder ? "" : domToText(editor);
+      const clampedOffset = offset === null ? text.length : Math.min(offset, text.length);
+      applyEdit(text, clampedOffset);
+    });
+    editor.addEventListener("scroll", syncScroll);
+    editor.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        // Handle the newline ourselves instead of letting contenteditable insert
+        // its own <br>: at end-of-content the browser inserts TWO <br> elements
+        // (one real break, one invisible placeholder), and Range.toString() counts
+        // <br> as 0 chars while innerText counts each as 1 newline - that mismatch
+        // silently corrupts the cursor offset. Same approach as Tab below.
         e.preventDefault();
-        const s = textarea.selectionStart, eIdx = textarea.selectionEnd;
-        textarea.value = textarea.value.slice(0, s) + "    " + textarea.value.slice(eIdx);
-        textarea.selectionStart = textarea.selectionEnd = s + 4;
-        refresh();
+        const offset = getCursorOffset(editor);
+        if (offset === null) return;
+        applyEdit(currentCode.slice(0, offset) + "\n" + currentCode.slice(offset), offset + 1);
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        const offset = getCursorOffset(editor);
+        if (offset === null) return;
+        applyEdit(currentCode.slice(0, offset) + "    " + currentCode.slice(offset), offset + 4);
       }
     });
+    editor.addEventListener("paste", (e) => {
+      e.preventDefault();
+      const text = (e.clipboardData || window.clipboardData).getData("text/plain");
+      const offset = getCursorOffset(editor);
+      if (offset === null) return;
+      applyEdit(currentCode.slice(0, offset) + text + currentCode.slice(offset), offset + text.length);
+    });
 
-    const codeArea = el("div", { class: "code-area" }, [highlightLayer, textarea]);
+    const codeArea = el("div", { class: "code-area" }, [editor]);
     const wrapRow = el("div", { class: "code-wrap" }, [linesEl, codeArea]);
     box.appendChild(wrapRow);
-    refresh();
+    renderHighlight();
+    updateLines();
 
     const runRow = el("div", { class: "run-row" });
     if (!noRun) {
@@ -170,7 +310,7 @@
         body.className = "output-body neutral";
         body.textContent = "Compiling and running\u2026";
         try {
-          const result = await runOnWandbox(textarea.value, lang);
+          const result = await runOnWandbox(currentCode, lang);
           body.textContent = result.text;
           body.className = "output-body " + result.kind;
         } catch (err) {
@@ -184,13 +324,12 @@
       });
 
       resetBtn.addEventListener("click", () => {
-        textarea.value = originalCode;
-        refresh();
+        applyEdit(originalCode, 0);
         resetBtn.style.display = "none";
         outPanel.classList.remove("show");
       });
-      textarea.addEventListener("input", () => {
-        resetBtn.style.display = textarea.value !== originalCode ? "inline-block" : "none";
+      editor.addEventListener("input", () => {
+        resetBtn.style.display = currentCode !== originalCode ? "inline-block" : "none";
       });
 
       runRow.appendChild(runBtn);
