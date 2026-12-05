@@ -159,6 +159,31 @@ a { color: var(--accent); }
   font-size: 0.89em;
 }
 
+/* Expected-output callout inside a challenge's problem statement */
+.challenge-expected {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  background: var(--good-bg);
+  border: 1px solid var(--good);
+  border-radius: 8px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.86rem;
+  color: var(--good);
+  white-space: pre-wrap;
+  position: relative;
+}
+.challenge-expected::before {
+  content: "Expected output";
+  display: block;
+  font-family: inherit;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--good);
+  opacity: 0.75;
+  margin-bottom: 6px;
+}
+
 /* read-tracking checkbox */
 .track {
   display: inline-flex;
